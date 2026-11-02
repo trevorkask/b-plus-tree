@@ -371,6 +371,34 @@ TEST(ArcReplacerTest, DISABLED_RemoveBehaviorTest) {
   }
 }
 
-// Feel free to write more tests!
+TEST(ArcReplacerTest, PinnedFramesAndFallback) {
+  ArcReplacer replacer(2);
+  replacer.RecordAccess(0, 10);
+  replacer.RecordAccess(1, 11);
+  replacer.RecordAccess(1, 11);
+  EXPECT_FALSE(replacer.Evict().has_value());
+  replacer.SetEvictable(1, true);
+  replacer.SetEvictable(1, true);
+  EXPECT_EQ(1, replacer.Size());
+  EXPECT_EQ(1, replacer.Evict());
+  EXPECT_FALSE(replacer.Evict().has_value());
+  replacer.RecordAccess(1, 12);
+  replacer.SetEvictable(0, true);
+  replacer.SetEvictable(0, false);
+  EXPECT_EQ(0, replacer.Size());
+  replacer.SetEvictable(1, true);
+  EXPECT_EQ(1, replacer.Evict());
+}
+
+TEST(ArcReplacerTest, SingleFrameReuse) {
+  ArcReplacer replacer(1);
+  for (page_id_t page = 0; page < 1000; ++page) {
+    replacer.RecordAccess(0, page);
+    EXPECT_EQ(0, replacer.Size());
+    replacer.SetEvictable(0, true);
+    EXPECT_EQ(0, replacer.Evict());
+    EXPECT_EQ(0, replacer.Size());
+  }
+}
 
 }  // namespace bustub
