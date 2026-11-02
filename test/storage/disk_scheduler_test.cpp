@@ -13,6 +13,9 @@
 #include <cstring>
 #include <future>  // NOLINT
 #include <memory>
+#include <stdexcept>
+#include <utility>
+#include <vector>
 
 #include "common/exception.h"
 #include "gtest/gtest.h"
@@ -54,6 +57,61 @@ TEST(DiskSchedulerTest, DISABLED_ScheduleWriteReadPageTest) {
 
   disk_scheduler = nullptr;  // Call the DiskScheduler destructor to finish all scheduled jobs.
   dm->ShutDown();
+}
+
+TEST(DiskSchedulerTest, BatchOrderAndShutdown) {
+  DiskManagerUnlimitedMemory disk_manager;
+  char first[BUSTUB_PAGE_SIZE] = "first";
+  char second[BUSTUB_PAGE_SIZE] = "second";
+  char read_first[BUSTUB_PAGE_SIZE] = {};
+  char read_second[BUSTUB_PAGE_SIZE] = {};
+  std::vector<std::future<bool>> completions;
+  {
+    DiskScheduler scheduler(&disk_manager);
+    std::vector<DiskRequest> requests;
+    requests.push_back({true, first, 0, {}});
+    requests.push_back({false, read_first, 0, {}});
+    requests.push_back({true, second, 0, {}});
+    requests.push_back({false, read_second, 0, {}});
+    for (auto &request : requests) {
+      completions.push_back(request.callback_.get_future());
+    }
+    scheduler.Schedule(requests);
+  }
+  for (auto &completion : completions) {
+    EXPECT_TRUE(completion.get());
+  }
+  EXPECT_EQ(0, std::memcmp(first, read_first, BUSTUB_PAGE_SIZE));
+  EXPECT_EQ(0, std::memcmp(second, read_second, BUSTUB_PAGE_SIZE));
+}
+
+class FailingDiskManager : public DiskManagerUnlimitedMemory {
+ public:
+  void ReadPage(page_id_t page_id, char *page_data) override {
+    if (page_id == 1) {
+      throw std::runtime_error("Read failed");
+    }
+    DiskManagerUnlimitedMemory::ReadPage(page_id, page_data);
+  }
+};
+
+TEST(DiskSchedulerTest, FailureDoesNotStopWorker) {
+  FailingDiskManager disk_manager;
+  DiskScheduler scheduler(&disk_manager);
+  char data[BUSTUB_PAGE_SIZE] = "saved";
+  char result[BUSTUB_PAGE_SIZE] = {};
+  std::vector<DiskRequest> requests;
+  requests.push_back({false, result, 1, {}});
+  requests.push_back({true, data, 0, {}});
+  requests.push_back({false, result, 0, {}});
+  auto failed = requests[0].callback_.get_future();
+  auto written = requests[1].callback_.get_future();
+  auto read = requests[2].callback_.get_future();
+  scheduler.Schedule(requests);
+  EXPECT_THROW(failed.get(), std::runtime_error);
+  EXPECT_TRUE(written.get());
+  EXPECT_TRUE(read.get());
+  EXPECT_EQ(0, std::memcmp(data, result, BUSTUB_PAGE_SIZE));
 }
 
 }  // namespace bustub
