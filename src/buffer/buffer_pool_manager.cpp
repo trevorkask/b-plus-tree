@@ -11,6 +11,9 @@
 //===----------------------------------------------------------------------===//
 
 #include "buffer/buffer_pool_manager.h"
+
+#include <utility>
+#include <vector>
 #include "buffer/arc_replacer.h"
 #include "common/config.h"
 #include "common/macros.h"
@@ -47,6 +50,7 @@ void FrameHeader::Reset() {
   std::fill(data_.begin(), data_.end(), 0);
   pin_count_.store(0);
   is_dirty_ = false;
+  page_id_ = INVALID_PAGE_ID;
 }
 
 /**
@@ -117,7 +121,7 @@ auto BufferPoolManager::Size() const -> size_t { return num_frames_; }
  *
  * @return The page ID of the newly allocated page.
  */
-auto BufferPoolManager::NewPage() -> page_id_t { UNIMPLEMENTED("TODO(P1): Add implementation."); }
+auto BufferPoolManager::NewPage() -> page_id_t { return next_page_id_.fetch_add(1); }
 
 /**
  * @brief Removes a page from the database, both on disk and in memory.
@@ -138,7 +142,22 @@ auto BufferPoolManager::NewPage() -> page_id_t { UNIMPLEMENTED("TODO(P1): Add im
  * @param page_id The page ID of the page we want to delete.
  * @return `false` if the page exists but could not be deleted, `true` if the page didn't exist or deletion succeeded.
  */
-auto BufferPoolManager::DeletePage(page_id_t page_id) -> bool { UNIMPLEMENTED("TODO(P1): Add implementation."); }
+auto BufferPoolManager::DeletePage(page_id_t page_id) -> bool {
+  std::lock_guard<std::mutex> guard(*bpm_latch_);
+  auto it = page_table_.find(page_id);
+  if (it != page_table_.end()) {
+    auto frame = frames_[it->second];
+    if (frame->pin_count_.load() != 0) {
+      return false;
+    }
+    replacer_->Remove(frame->frame_id_);
+    page_table_.erase(it);
+    frame->Reset();
+    free_frames_.push_back(frame->frame_id_);
+  }
+  disk_scheduler_->DeallocatePage(page_id);
+  return true;
+}
 
 /**
  * @brief Acquires an optional write-locked guard over a page of data. The user can specify an `AccessType` if needed.
@@ -180,7 +199,11 @@ auto BufferPoolManager::DeletePage(page_id_t page_id) -> bool { UNIMPLEMENTED("T
  * returns `std::nullopt`; otherwise, returns a `WritePageGuard` ensuring exclusive and mutable access to a page's data.
  */
 auto BufferPoolManager::CheckedWritePage(page_id_t page_id, AccessType access_type) -> std::optional<WritePageGuard> {
-  UNIMPLEMENTED("TODO(P1): Add implementation.");
+  auto frame = PinPage(page_id, access_type);
+  if (frame == nullptr) {
+    return std::nullopt;
+  }
+  return WritePageGuard(page_id, std::move(frame), replacer_, bpm_latch_, disk_scheduler_);
 }
 
 /**
@@ -208,7 +231,11 @@ auto BufferPoolManager::CheckedWritePage(page_id_t page_id, AccessType access_ty
  * returns `std::nullopt`; otherwise, returns a `ReadPageGuard` ensuring shared and read-only access to a page's data.
  */
 auto BufferPoolManager::CheckedReadPage(page_id_t page_id, AccessType access_type) -> std::optional<ReadPageGuard> {
-  UNIMPLEMENTED("TODO(P1): Add implementation.");
+  auto frame = PinPage(page_id, access_type);
+  if (frame == nullptr) {
+    return std::nullopt;
+  }
+  return ReadPageGuard(page_id, std::move(frame), replacer_, bpm_latch_, disk_scheduler_);
 }
 
 /**
@@ -356,7 +383,61 @@ void BufferPoolManager::FlushAllPages() { UNIMPLEMENTED("TODO(P1): Add implement
  * @return std::optional<size_t> The pin count if the page exists; otherwise, `std::nullopt`.
  */
 auto BufferPoolManager::GetPinCount(page_id_t page_id) -> std::optional<size_t> {
-  UNIMPLEMENTED("TODO(P1): Add implementation.");
+  std::lock_guard<std::mutex> guard(*bpm_latch_);
+  auto it = page_table_.find(page_id);
+  if (it == page_table_.end()) {
+    return std::nullopt;
+  }
+  return frames_[it->second]->pin_count_.load();
+}
+
+auto BufferPoolManager::PinPage(page_id_t page_id, AccessType access_type) -> std::shared_ptr<FrameHeader> {
+  std::lock_guard<std::mutex> guard(*bpm_latch_);
+  if (page_id < 0) {
+    return nullptr;
+  }
+  auto it = page_table_.find(page_id);
+  if (it != page_table_.end()) {
+    auto frame = frames_[it->second];
+    frame->pin_count_.fetch_add(1);
+    replacer_->RecordAccess(frame->frame_id_, page_id, access_type);
+    replacer_->SetEvictable(frame->frame_id_, false);
+    return frame;
+  }
+  frame_id_t frame_id;
+  if (!free_frames_.empty()) {
+    frame_id = free_frames_.front();
+    free_frames_.pop_front();
+  } else {
+    auto victim = replacer_->Evict();
+    if (!victim.has_value()) {
+      return nullptr;
+    }
+    frame_id = victim.value();
+  }
+  auto frame = frames_[frame_id];
+  if (frame->is_dirty_) {
+    auto promise = disk_scheduler_->CreatePromise();
+    auto completion = promise.get_future();
+    std::vector<DiskRequest> requests;
+    requests.push_back({true, frame->GetDataMut(), frame->page_id_, std::move(promise)});
+    disk_scheduler_->Schedule(requests);
+    BUSTUB_ENSURE(completion.get(), "Page write failed");
+  }
+  page_table_.erase(frame->page_id_);
+  frame->Reset();
+  auto promise = disk_scheduler_->CreatePromise();
+  auto completion = promise.get_future();
+  std::vector<DiskRequest> requests;
+  requests.push_back({false, frame->GetDataMut(), page_id, std::move(promise)});
+  disk_scheduler_->Schedule(requests);
+  BUSTUB_ENSURE(completion.get(), "Page read failed");
+  frame->page_id_ = page_id;
+  frame->pin_count_.store(1);
+  page_table_[page_id] = frame_id;
+  replacer_->RecordAccess(frame_id, page_id, access_type);
+  replacer_->SetEvictable(frame_id, false);
+  return frame;
 }
 
 }  // namespace bustub

@@ -87,6 +87,7 @@ class FrameHeader {
    * If the frame does not hold any page data, the frame contains all null bytes.
    */
   std::vector<char> data_;
+  page_id_t page_id_{INVALID_PAGE_ID};
 
   /**
    * TODO(P1): You may add any fields or helper functions under here that you think are necessary.
@@ -127,6 +128,8 @@ class BufferPoolManager {
   auto GetPinCount(page_id_t page_id) -> std::optional<size_t>;
 
  private:
+  auto PinPage(page_id_t page_id, AccessType access_type) -> std::shared_ptr<FrameHeader>;
+
   /** @brief The number of frames in the buffer pool. */
   const size_t num_frames_;
 
