@@ -15,6 +15,7 @@
 
 #include "buffer/buffer_pool_manager.h"
 #include "gtest/gtest.h"
+#include "storage/disk/disk_manager_memory.h"
 #include "storage/page/page_guard.h"
 
 namespace bustub {
@@ -426,6 +427,67 @@ TEST(BufferPoolManagerTest, DISABLED_EvictableTest) {
       readers[i].join();
     }
   }
+}
+
+TEST(BufferPoolManagerTest, FlushPersistence) {
+  DiskManagerUnlimitedMemory disk;
+  BufferPoolManager bpm(2, &disk);
+  auto first = bpm.NewPage();
+  auto second = bpm.NewPage();
+  EXPECT_FALSE(bpm.FlushPage(first));
+  EXPECT_FALSE(bpm.FlushPageUnsafe(first));
+  {
+    auto guard = bpm.WritePage(first);
+    CopyString(guard.GetDataMut(), "first");
+    EXPECT_TRUE(bpm.FlushPageUnsafe(first));
+    EXPECT_FALSE(guard.IsDirty());
+    CopyString(guard.GetDataMut(), "updated");
+  }
+  EXPECT_TRUE(bpm.FlushPage(first));
+  EXPECT_EQ(0, bpm.GetPinCount(first));
+  char data[BUSTUB_PAGE_SIZE] = {};
+  disk.ReadPage(first, data);
+  EXPECT_STREQ("updated", data);
+  {
+    auto guard = bpm.WritePage(second);
+    CopyString(guard.GetDataMut(), "second");
+  }
+  bpm.FlushAllPages();
+  disk.ReadPage(second, data);
+  EXPECT_STREQ("second", data);
+  {
+    auto guard = bpm.WritePage(second);
+    CopyString(guard.GetDataMut(), "last");
+    bpm.FlushAllPagesUnsafe();
+    EXPECT_FALSE(guard.IsDirty());
+  }
+  disk.ReadPage(second, data);
+  EXPECT_STREQ("last", data);
+  EXPECT_TRUE(bpm.DeletePage(first));
+  EXPECT_FALSE(bpm.FlushPage(first));
+  EXPECT_FALSE(bpm.GetPinCount(first).has_value());
+}
+
+TEST(BufferPoolManagerTest, FlushWaitsForWriter) {
+  DiskManagerUnlimitedMemory disk;
+  BufferPoolManager bpm(1, &disk);
+  auto page = bpm.NewPage();
+  auto writer = bpm.WritePage(page);
+  CopyString(writer.GetDataMut(), "before");
+  std::promise<void> started;
+  auto ready = started.get_future();
+  std::thread flusher([&] {
+    started.set_value();
+    EXPECT_TRUE(bpm.FlushPage(page));
+  });
+  ready.wait();
+  CopyString(writer.GetDataMut(), "after");
+  writer.Drop();
+  flusher.join();
+  char data[BUSTUB_PAGE_SIZE] = {};
+  disk.ReadPage(page, data);
+  EXPECT_STREQ("after", data);
+  EXPECT_EQ(0, bpm.GetPinCount(page));
 }
 
 }  // namespace bustub

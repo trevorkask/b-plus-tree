@@ -307,7 +307,29 @@ auto BufferPoolManager::ReadPage(page_id_t page_id, AccessType access_type) -> R
  * @param page_id The page ID of the page to be flushed.
  * @return `false` if the page could not be found in the page table; otherwise, `true`.
  */
-auto BufferPoolManager::FlushPageUnsafe(page_id_t page_id) -> bool { UNIMPLEMENTED("TODO(P1): Add implementation."); }
+auto BufferPoolManager::FlushPageUnsafe(page_id_t page_id) -> bool {
+  std::lock_guard<std::mutex> guard(*bpm_latch_);
+  auto it = page_table_.find(page_id);
+  if (it == page_table_.end()) {
+    return false;
+  }
+  auto frame = frames_[it->second];
+  if (!frame->is_dirty_.exchange(false)) {
+    return true;
+  }
+  try {
+    auto promise = disk_scheduler_->CreatePromise();
+    auto completion = promise.get_future();
+    std::vector<DiskRequest> requests;
+    requests.push_back({true, frame->GetDataMut(), page_id, std::move(promise)});
+    disk_scheduler_->Schedule(requests);
+    BUSTUB_ENSURE(completion.get(), "Page flush failed");
+  } catch (...) {
+    frame->is_dirty_ = true;
+    throw;
+  }
+  return true;
+}
 
 /**
  * @brief Flushes a page's data out to disk safely.
@@ -327,7 +349,22 @@ auto BufferPoolManager::FlushPageUnsafe(page_id_t page_id) -> bool { UNIMPLEMENT
  * @param page_id The page ID of the page to be flushed.
  * @return `false` if the page could not be found in the page table; otherwise, `true`.
  */
-auto BufferPoolManager::FlushPage(page_id_t page_id) -> bool { UNIMPLEMENTED("TODO(P1): Add implementation."); }
+auto BufferPoolManager::FlushPage(page_id_t page_id) -> bool {
+  std::shared_ptr<FrameHeader> frame;
+  {
+    std::lock_guard<std::mutex> guard(*bpm_latch_);
+    auto it = page_table_.find(page_id);
+    if (it == page_table_.end()) {
+      return false;
+    }
+    frame = frames_[it->second];
+    frame->pin_count_.fetch_add(1);
+    replacer_->SetEvictable(frame->frame_id_, false);
+  }
+  auto guard = ReadPageGuard(page_id, std::move(frame), replacer_, bpm_latch_, disk_scheduler_);
+  guard.Flush();
+  return true;
+}
 
 /**
  * @brief Flushes all page data that is in memory to disk unsafely.
@@ -342,7 +379,19 @@ auto BufferPoolManager::FlushPage(page_id_t page_id) -> bool { UNIMPLEMENTED("TO
  *
  * TODO(P1): Add implementation
  */
-void BufferPoolManager::FlushAllPagesUnsafe() { UNIMPLEMENTED("TODO(P1): Add implementation."); }
+void BufferPoolManager::FlushAllPagesUnsafe() {
+  std::vector<page_id_t> pages;
+  {
+    std::lock_guard<std::mutex> guard(*bpm_latch_);
+    pages.reserve(page_table_.size());
+    for (const auto &[page_id, frame_id] : page_table_) {
+      pages.push_back(page_id);
+    }
+  }
+  for (auto page_id : pages) {
+    FlushPageUnsafe(page_id);
+  }
+}
 
 /**
  * @brief Flushes all page data that is in memory to disk safely.
@@ -356,7 +405,19 @@ void BufferPoolManager::FlushAllPagesUnsafe() { UNIMPLEMENTED("TODO(P1): Add imp
  *
  * TODO(P1): Add implementation
  */
-void BufferPoolManager::FlushAllPages() { UNIMPLEMENTED("TODO(P1): Add implementation."); }
+void BufferPoolManager::FlushAllPages() {
+  std::vector<page_id_t> pages;
+  {
+    std::lock_guard<std::mutex> guard(*bpm_latch_);
+    pages.reserve(page_table_.size());
+    for (const auto &[page_id, frame_id] : page_table_) {
+      pages.push_back(page_id);
+    }
+  }
+  for (auto page_id : pages) {
+    FlushPage(page_id);
+  }
+}
 
 /**
  * @brief Retrieves the pin count of a page. If the page does not exist in memory, return `std::nullopt`.
