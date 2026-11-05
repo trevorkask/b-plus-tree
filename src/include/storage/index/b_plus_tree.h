@@ -122,6 +122,12 @@ class BPlusTree {
   std::shared_ptr<TracedBufferPoolManager> bpm_;
 
  private:
+  auto LeafKeyIndex(const LeafPage *page, const KeyType &key) const -> int;
+
+  auto ChildIndex(const InternalPage *page, const KeyType &key) const -> int;
+
+  void InsertIntoParent(Context &ctx, page_id_t left_id, const KeyType &key, page_id_t right_id);
+
   void ToGraph(page_id_t page_id, const BPlusTreePage *page, std::ofstream &out);
 
   void PrintTree(page_id_t page_id, const BPlusTreePage *page);

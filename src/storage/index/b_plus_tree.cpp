@@ -35,7 +35,40 @@ BPLUSTREE_TYPE::BPlusTree(std::string name, page_id_t header_page_id, BufferPool
  * @return Returns true if this B+ tree has no keys and values.
  */
 FULL_INDEX_TEMPLATE_ARGUMENTS
-auto BPLUSTREE_TYPE::IsEmpty() const -> bool { UNIMPLEMENTED("TODO(P2): Add implementation."); }
+auto BPLUSTREE_TYPE::IsEmpty() const -> bool {
+  ReadPageGuard header = bpm_->ReadPage(header_page_id_);
+  return header.As<BPlusTreeHeaderPage>()->root_page_id_ == INVALID_PAGE_ID;
+}
+
+FULL_INDEX_TEMPLATE_ARGUMENTS
+auto BPLUSTREE_TYPE::LeafKeyIndex(const LeafPage *page, const KeyType &key) const -> int {
+  int left = 0;
+  int right = page->GetSize();
+  while (left < right) {
+    int mid = left + (right - left) / 2;
+    if (comparator_(page->KeyAt(mid), key) < 0) {
+      left = mid + 1;
+    } else {
+      right = mid;
+    }
+  }
+  return left;
+}
+
+FULL_INDEX_TEMPLATE_ARGUMENTS
+auto BPLUSTREE_TYPE::ChildIndex(const InternalPage *page, const KeyType &key) const -> int {
+  int left = 1;
+  int right = page->GetSize();
+  while (left < right) {
+    int mid = left + (right - left) / 2;
+    if (comparator_(page->KeyAt(mid), key) <= 0) {
+      left = mid + 1;
+    } else {
+      right = mid;
+    }
+  }
+  return left - 1;
+}
 
 /*****************************************************************************
  * SEARCH
@@ -51,9 +84,25 @@ auto BPLUSTREE_TYPE::IsEmpty() const -> bool { UNIMPLEMENTED("TODO(P2): Add impl
  */
 FULL_INDEX_TEMPLATE_ARGUMENTS
 auto BPLUSTREE_TYPE::GetValue(const KeyType &key, std::vector<ValueType> *result) -> bool {
-  UNIMPLEMENTED("TODO(P2): Add implementation.");
-  // Declaration of context instance. Using the Context is not necessary but advised.
-  Context ctx;
+  ReadPageGuard header = bpm_->ReadPage(header_page_id_);
+  const auto root_id = header.As<BPlusTreeHeaderPage>()->root_page_id_;
+  if (root_id == INVALID_PAGE_ID) {
+    return false;
+  }
+  ReadPageGuard guard = bpm_->ReadPage(root_id);
+  header.Drop();
+  while (!guard.As<BPlusTreePage>()->IsLeafPage()) {
+    const auto *page = guard.As<InternalPage>();
+    ReadPageGuard child = bpm_->ReadPage(page->ValueAt(ChildIndex(page, key)));
+    guard = std::move(child);
+  }
+  const auto *leaf = guard.As<LeafPage>();
+  const int index = LeafKeyIndex(leaf, key);
+  if (index == leaf->GetSize() || comparator_(leaf->KeyAt(index), key) != 0) {
+    return false;
+  }
+  result->push_back(leaf->ValueAt(index));
+  return true;
 }
 
 /*****************************************************************************
@@ -72,9 +121,136 @@ auto BPLUSTREE_TYPE::GetValue(const KeyType &key, std::vector<ValueType> *result
  */
 FULL_INDEX_TEMPLATE_ARGUMENTS
 auto BPLUSTREE_TYPE::Insert(const KeyType &key, const ValueType &value) -> bool {
-  UNIMPLEMENTED("TODO(P2): Add implementation.");
-  // Declaration of context instance. Using the Context is not necessary but advised.
   Context ctx;
+  ctx.header_page_ = bpm_->WritePage(header_page_id_);
+  ctx.root_page_id_ = ctx.header_page_->As<BPlusTreeHeaderPage>()->root_page_id_;
+  if (ctx.root_page_id_ == INVALID_PAGE_ID) {
+    const auto root_id = bpm_->NewPage();
+    WritePageGuard guard = bpm_->WritePage(root_id);
+    auto *leaf = guard.AsMut<LeafPage>();
+    leaf->Init(leaf_max_size_);
+    leaf->SetKeyAt(0, key);
+    leaf->SetValueAt(0, value);
+    leaf->SetSize(1);
+    ctx.header_page_->AsMut<BPlusTreeHeaderPage>()->root_page_id_ = root_id;
+    ctx.header_page_.reset();
+    return true;
+  }
+
+  auto release_ancestors = [&ctx]() {
+    ctx.header_page_.reset();
+    while (!ctx.write_set_.empty()) {
+      ctx.write_set_.pop_front();
+    }
+  };
+
+  WritePageGuard guard = bpm_->WritePage(ctx.root_page_id_);
+  while (true) {
+    const auto *page = guard.As<BPlusTreePage>();
+    const int limit = page->IsLeafPage() ? page->GetMaxSize() - 1 : page->GetMaxSize();
+    if (page->GetSize() < limit) {
+      release_ancestors();
+    }
+    ctx.write_set_.push_back(std::move(guard));
+    if (page->IsLeafPage()) {
+      break;
+    }
+    const auto *internal = ctx.write_set_.back().As<InternalPage>();
+    guard = bpm_->WritePage(internal->ValueAt(ChildIndex(internal, key)));
+  }
+
+  auto *leaf = ctx.write_set_.back().AsMut<LeafPage>();
+  const int index = LeafKeyIndex(leaf, key);
+  if (index < leaf->GetSize() && comparator_(leaf->KeyAt(index), key) == 0) {
+    release_ancestors();
+    return false;
+  }
+  for (int i = leaf->GetSize(); i > index; i--) {
+    leaf->SetKeyAt(i, leaf->KeyAt(i - 1));
+    leaf->SetValueAt(i, leaf->ValueAt(i - 1));
+  }
+  leaf->SetKeyAt(index, key);
+  leaf->SetValueAt(index, value);
+  leaf->ChangeSizeBy(1);
+  if (leaf->GetSize() < leaf->GetMaxSize()) {
+    release_ancestors();
+    return true;
+  }
+
+  const auto right_id = bpm_->NewPage();
+  WritePageGuard right_guard = bpm_->WritePage(right_id);
+  auto *right = right_guard.AsMut<LeafPage>();
+  right->Init(leaf_max_size_);
+  const int mid = leaf->GetSize() / 2;
+  const int right_size = leaf->GetSize() - mid;
+  for (int i = 0; i < right_size; i++) {
+    right->SetKeyAt(i, leaf->KeyAt(mid + i));
+    right->SetValueAt(i, leaf->ValueAt(mid + i));
+  }
+  right->SetSize(right_size);
+  right->SetNextPageId(leaf->GetNextPageId());
+  leaf->SetSize(mid);
+  leaf->SetNextPageId(right_id);
+  InsertIntoParent(ctx, ctx.write_set_.back().GetPageId(), right->KeyAt(0), right_id);
+  release_ancestors();
+  return true;
+}
+
+FULL_INDEX_TEMPLATE_ARGUMENTS
+void BPLUSTREE_TYPE::InsertIntoParent(Context &ctx, page_id_t left_id, const KeyType &key, page_id_t right_id) {
+  KeyType separator = key;
+  for (int depth = static_cast<int>(ctx.write_set_.size()) - 2; depth >= 0; depth--) {
+    auto &parent_guard = ctx.write_set_[depth];
+    auto *parent = parent_guard.AsMut<InternalPage>();
+    const int index = parent->ValueIndex(left_id) + 1;
+    BUSTUB_ASSERT(index > 0, "Split child is missing from its parent");
+    const int size = parent->GetSize();
+    if (size < parent->GetMaxSize()) {
+      for (int i = size; i > index; i--) {
+        parent->SetKeyAt(i, parent->KeyAt(i - 1));
+        parent->SetValueAt(i, parent->ValueAt(i - 1));
+      }
+      parent->SetKeyAt(index, separator);
+      parent->SetValueAt(index, right_id);
+      parent->ChangeSizeBy(1);
+      return;
+    }
+
+    const auto sibling_id = bpm_->NewPage();
+    WritePageGuard sibling_guard = bpm_->WritePage(sibling_id);
+    auto *sibling = sibling_guard.AsMut<InternalPage>();
+    sibling->Init(internal_max_size_);
+    const int mid = (size + 1) / 2;
+    auto merged_key = [&](int i) { return i == index ? separator : parent->KeyAt(i < index ? i : i - 1); };
+    auto merged_value = [&](int i) { return i == index ? right_id : parent->ValueAt(i < index ? i : i - 1); };
+    const KeyType promoted = merged_key(mid);
+    for (int i = mid; i <= size; i++) {
+      sibling->SetValueAt(i - mid, merged_value(i));
+      if (i > mid) {
+        sibling->SetKeyAt(i - mid, merged_key(i));
+      }
+    }
+    sibling->SetSize(size + 1 - mid);
+    for (int i = mid - 1; i >= index; i--) {
+      parent->SetKeyAt(i, merged_key(i));
+      parent->SetValueAt(i, merged_value(i));
+    }
+    parent->SetSize(mid);
+    separator = promoted;
+    left_id = parent_guard.GetPageId();
+    right_id = sibling_id;
+  }
+
+  BUSTUB_ASSERT(ctx.header_page_.has_value(), "Root split requires the header guard");
+  const auto root_id = bpm_->NewPage();
+  WritePageGuard root_guard = bpm_->WritePage(root_id);
+  auto *root = root_guard.AsMut<InternalPage>();
+  root->Init(internal_max_size_);
+  root->SetValueAt(0, left_id);
+  root->SetKeyAt(1, separator);
+  root->SetValueAt(1, right_id);
+  root->SetSize(2);
+  ctx.header_page_->AsMut<BPlusTreeHeaderPage>()->root_page_id_ = root_id;
 }
 
 /*****************************************************************************
@@ -132,7 +308,10 @@ auto BPLUSTREE_TYPE::End() -> INDEXITERATOR_TYPE { UNIMPLEMENTED("TODO(P2): Add 
  * You may want to implement this while implementing Task #3.
  */
 FULL_INDEX_TEMPLATE_ARGUMENTS
-auto BPLUSTREE_TYPE::GetRootPageId() -> page_id_t { UNIMPLEMENTED("TODO(P2): Add implementation."); }
+auto BPLUSTREE_TYPE::GetRootPageId() -> page_id_t {
+  ReadPageGuard header = bpm_->ReadPage(header_page_id_);
+  return header.As<BPlusTreeHeaderPage>()->root_page_id_;
+}
 
 template class BPlusTree<GenericKey<4>, RID, GenericComparator<4>>;
 
