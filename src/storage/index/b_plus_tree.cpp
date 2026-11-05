@@ -98,7 +98,7 @@ auto BPLUSTREE_TYPE::GetValue(const KeyType &key, std::vector<ValueType> *result
   }
   const auto *leaf = guard.As<LeafPage>();
   const int index = LeafKeyIndex(leaf, key);
-  if (index == leaf->GetSize() || comparator_(leaf->KeyAt(index), key) != 0) {
+  if (index == leaf->GetSize() || comparator_(leaf->KeyAt(index), key) != 0 || leaf->IsTombstone(index)) {
     return false;
   }
   result->push_back(leaf->ValueAt(index));
@@ -162,16 +162,14 @@ auto BPLUSTREE_TYPE::Insert(const KeyType &key, const ValueType &value) -> bool 
   auto *leaf = ctx.write_set_.back().AsMut<LeafPage>();
   const int index = LeafKeyIndex(leaf, key);
   if (index < leaf->GetSize() && comparator_(leaf->KeyAt(index), key) == 0) {
+    const bool revived = leaf->ClearTombstone(index);
+    if (revived) {
+      leaf->SetValueAt(index, value);
+    }
     release_ancestors();
-    return false;
+    return revived;
   }
-  for (int i = leaf->GetSize(); i > index; i--) {
-    leaf->SetKeyAt(i, leaf->KeyAt(i - 1));
-    leaf->SetValueAt(i, leaf->ValueAt(i - 1));
-  }
-  leaf->SetKeyAt(index, key);
-  leaf->SetValueAt(index, value);
-  leaf->ChangeSizeBy(1);
+  leaf->InsertAt(index, key, value);
   if (leaf->GetSize() < leaf->GetMaxSize()) {
     release_ancestors();
     return true;
@@ -181,15 +179,7 @@ auto BPLUSTREE_TYPE::Insert(const KeyType &key, const ValueType &value) -> bool 
   WritePageGuard right_guard = bpm_->WritePage(right_id);
   auto *right = right_guard.AsMut<LeafPage>();
   right->Init(leaf_max_size_);
-  const int mid = leaf->GetSize() / 2;
-  const int right_size = leaf->GetSize() - mid;
-  for (int i = 0; i < right_size; i++) {
-    right->SetKeyAt(i, leaf->KeyAt(mid + i));
-    right->SetValueAt(i, leaf->ValueAt(mid + i));
-  }
-  right->SetSize(right_size);
-  right->SetNextPageId(leaf->GetNextPageId());
-  leaf->SetSize(mid);
+  leaf->SplitTo(right);
   leaf->SetNextPageId(right_id);
   InsertIntoParent(ctx, ctx.write_set_.back().GetPageId(), right->KeyAt(0), right_id);
   release_ancestors();
@@ -267,9 +257,171 @@ void BPLUSTREE_TYPE::InsertIntoParent(Context &ctx, page_id_t left_id, const Key
  */
 FULL_INDEX_TEMPLATE_ARGUMENTS
 void BPLUSTREE_TYPE::Remove(const KeyType &key) {
-  // Declaration of context instance.
   Context ctx;
-  UNIMPLEMENTED("TODO(P2): Add implementation.");
+  ctx.header_page_ = bpm_->WritePage(header_page_id_);
+  ctx.root_page_id_ = ctx.header_page_->As<BPlusTreeHeaderPage>()->root_page_id_;
+  if (ctx.root_page_id_ == INVALID_PAGE_ID) {
+    return;
+  }
+  auto release_ancestors = [&ctx]() {
+    ctx.header_page_.reset();
+    while (!ctx.write_set_.empty()) {
+      ctx.write_set_.pop_front();
+    }
+  };
+  WritePageGuard guard = bpm_->WritePage(ctx.root_page_id_);
+  while (true) {
+    const auto *page = guard.As<BPlusTreePage>();
+    const int minimum = ctx.IsRootPage(guard.GetPageId()) ? (page->IsLeafPage() ? 1 : 2) : page->GetMinSize();
+    if (page->GetSize() > minimum) {
+      release_ancestors();
+    }
+    ctx.write_set_.push_back(std::move(guard));
+    if (page->IsLeafPage()) {
+      break;
+    }
+    const auto *internal = ctx.write_set_.back().As<InternalPage>();
+    guard = bpm_->WritePage(internal->ValueAt(ChildIndex(internal, key)));
+  }
+  auto *leaf = ctx.write_set_.back().AsMut<LeafPage>();
+  const int index = LeafKeyIndex(leaf, key);
+  if (index == leaf->GetSize() || comparator_(leaf->KeyAt(index), key) != 0 || leaf->IsTombstone(index)) {
+    release_ancestors();
+    return;
+  }
+  leaf->DeleteAt(index);
+  std::vector<page_id_t> removed_pages;
+  RebalanceAfterDelete(ctx, &removed_pages);
+  release_ancestors();
+  for (auto page_id : removed_pages) {
+    bpm_->DeletePage(page_id);
+  }
+}
+
+FULL_INDEX_TEMPLATE_ARGUMENTS
+void BPLUSTREE_TYPE::RebalanceAfterDelete(Context &ctx, std::vector<page_id_t> *removed_pages) {
+  for (int depth = static_cast<int>(ctx.write_set_.size()) - 1; depth >= 0; depth--) {
+    auto &guard = ctx.write_set_[depth];
+    auto *page = guard.AsMut<BPlusTreePage>();
+    if (ctx.IsRootPage(guard.GetPageId())) {
+      if (page->IsLeafPage() && page->GetSize() == 0) {
+        ctx.header_page_->AsMut<BPlusTreeHeaderPage>()->root_page_id_ = INVALID_PAGE_ID;
+        removed_pages->push_back(guard.GetPageId());
+      } else if (!page->IsLeafPage() && page->GetSize() == 1) {
+        ctx.header_page_->AsMut<BPlusTreeHeaderPage>()->root_page_id_ = guard.As<InternalPage>()->ValueAt(0);
+        removed_pages->push_back(guard.GetPageId());
+      }
+      return;
+    }
+    if (page->GetSize() >= page->GetMinSize()) {
+      return;
+    }
+    BUSTUB_ASSERT(depth > 0, "Underfull page requires a parent guard");
+    auto *parent = ctx.write_set_[depth - 1].AsMut<InternalPage>();
+    const int index = parent->ValueIndex(guard.GetPageId());
+    BUSTUB_ASSERT(index >= 0, "Deleted child is missing from its parent");
+    const bool use_left = index > 0;
+    const int sibling_index = use_left ? index - 1 : index + 1;
+    WritePageGuard sibling_guard = bpm_->WritePage(parent->ValueAt(sibling_index));
+    auto *sibling = sibling_guard.AsMut<BPlusTreePage>();
+    const int separator_index = use_left ? index : index + 1;
+
+    while (page->GetSize() < page->GetMinSize() && sibling->GetSize() > sibling->GetMinSize()) {
+      if (page->IsLeafPage()) {
+        auto *leaf = guard.AsMut<LeafPage>();
+        auto *donor = sibling_guard.AsMut<LeafPage>();
+        const auto donor_tombs = donor->GetTombstones();
+        const int recipient_tombs = static_cast<int>(leaf->GetTombstones().size());
+        int count = 0;
+        int moved_tombs = 0;
+        while (donor->GetSize() - count > donor->GetMinSize()) {
+          const int source = use_left ? donor->GetSize() - count - 1 : count;
+          moved_tombs += donor->IsTombstone(source) ? 1 : 0;
+          count++;
+          const int flushed = std::max(0, recipient_tombs + moved_tombs - static_cast<int>(LEAF_PAGE_TOMB_CNT));
+          if (leaf->GetSize() + count - flushed >= leaf->GetMinSize()) {
+            break;
+          }
+        }
+        const int start = use_left ? donor->GetSize() - count : 0;
+        const auto first_key = donor->KeyAt(start);
+        const auto last_key = donor->KeyAt(start + count - 1);
+        for (int i = 0; i < count; i++) {
+          leaf->InsertAt(use_left ? i : leaf->GetSize(), donor->KeyAt(start + i), donor->ValueAt(start + i));
+        }
+        for (int i = 0; i < count; i++) {
+          donor->RemoveAt(start);
+        }
+        for (const auto &tombstone : donor_tombs) {
+          if (comparator_(tombstone, first_key) >= 0 && comparator_(tombstone, last_key) <= 0) {
+            leaf->DeleteAt(LeafKeyIndex(leaf, tombstone));
+          }
+        }
+        parent->SetKeyAt(separator_index, use_left ? leaf->KeyAt(0) : donor->KeyAt(0));
+      } else {
+        auto *node = guard.AsMut<InternalPage>();
+        auto *donor = sibling_guard.AsMut<InternalPage>();
+        const int size = node->GetSize();
+        if (use_left) {
+          for (int i = size; i > 0; i--) {
+            node->SetValueAt(i, node->ValueAt(i - 1));
+            if (i > 1) {
+              node->SetKeyAt(i, node->KeyAt(i - 1));
+            }
+          }
+          node->SetKeyAt(1, parent->KeyAt(separator_index));
+          node->SetValueAt(0, donor->ValueAt(donor->GetSize() - 1));
+          parent->SetKeyAt(separator_index, donor->KeyAt(donor->GetSize() - 1));
+        } else {
+          node->SetKeyAt(size, parent->KeyAt(separator_index));
+          node->SetValueAt(size, donor->ValueAt(0));
+          parent->SetKeyAt(separator_index, donor->KeyAt(1));
+          for (int i = 1; i < donor->GetSize(); i++) {
+            donor->SetValueAt(i - 1, donor->ValueAt(i));
+            if (i > 1) {
+              donor->SetKeyAt(i - 1, donor->KeyAt(i));
+            }
+          }
+        }
+        node->ChangeSizeBy(1);
+        donor->ChangeSizeBy(-1);
+      }
+    }
+    if (page->GetSize() >= page->GetMinSize()) {
+      return;
+    }
+
+    auto &left_guard = use_left ? sibling_guard : guard;
+    auto &right_guard = use_left ? guard : sibling_guard;
+    if (page->IsLeafPage()) {
+      auto *left = left_guard.AsMut<LeafPage>();
+      const auto *right = right_guard.As<LeafPage>();
+      for (int i = 0; i < right->GetSize(); i++) {
+        left->InsertAt(left->GetSize(), right->KeyAt(i), right->ValueAt(i));
+      }
+      for (const auto &tombstone : right->GetTombstones()) {
+        left->DeleteAt(LeafKeyIndex(left, tombstone));
+      }
+      left->SetNextPageId(right->GetNextPageId());
+    } else {
+      auto *left = left_guard.AsMut<InternalPage>();
+      const auto *right = right_guard.As<InternalPage>();
+      const int size = left->GetSize();
+      left->SetKeyAt(size, parent->KeyAt(separator_index));
+      left->SetValueAt(size, right->ValueAt(0));
+      for (int i = 1; i < right->GetSize(); i++) {
+        left->SetKeyAt(size + i, right->KeyAt(i));
+        left->SetValueAt(size + i, right->ValueAt(i));
+      }
+      left->ChangeSizeBy(right->GetSize());
+    }
+    removed_pages->push_back(right_guard.GetPageId());
+    for (int i = separator_index + 1; i < parent->GetSize(); i++) {
+      parent->SetKeyAt(i - 1, parent->KeyAt(i));
+      parent->SetValueAt(i - 1, parent->ValueAt(i));
+    }
+    parent->ChangeSizeBy(-1);
+  }
 }
 
 /*****************************************************************************

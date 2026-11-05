@@ -128,6 +128,8 @@ class BPlusTree {
 
   void InsertIntoParent(Context &ctx, page_id_t left_id, const KeyType &key, page_id_t right_id);
 
+  void RebalanceAfterDelete(Context &ctx, std::vector<page_id_t> *removed_pages);
+
   void ToGraph(page_id_t page_id, const BPlusTreePage *page, std::ofstream &out);
 
   void PrintTree(page_id_t page_id, const BPlusTreePage *page);

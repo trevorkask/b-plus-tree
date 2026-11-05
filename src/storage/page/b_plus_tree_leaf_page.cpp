@@ -79,6 +79,103 @@ auto B_PLUS_TREE_LEAF_PAGE_TYPE::ValueAt(int index) const -> ValueType { return 
 FULL_INDEX_TEMPLATE_ARGUMENTS
 void B_PLUS_TREE_LEAF_PAGE_TYPE::SetValueAt(int index, const ValueType &value) { rid_array_[index] = value; }
 
+FULL_INDEX_TEMPLATE_ARGUMENTS
+auto B_PLUS_TREE_LEAF_PAGE_TYPE::IsTombstone(int index) const -> bool {
+  for (size_t i = 0; i < num_tombstones_; i++) {
+    if (tombstones_[i] == static_cast<size_t>(index)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+FULL_INDEX_TEMPLATE_ARGUMENTS
+auto B_PLUS_TREE_LEAF_PAGE_TYPE::ClearTombstone(int index) -> bool {
+  for (size_t i = 0; i < num_tombstones_; i++) {
+    if (tombstones_[i] == static_cast<size_t>(index)) {
+      for (size_t j = i + 1; j < num_tombstones_; j++) {
+        tombstones_[j - 1] = tombstones_[j];
+      }
+      num_tombstones_--;
+      return true;
+    }
+  }
+  return false;
+}
+
+FULL_INDEX_TEMPLATE_ARGUMENTS
+void B_PLUS_TREE_LEAF_PAGE_TYPE::InsertAt(int index, const KeyType &key, const ValueType &value) {
+  for (int i = GetSize(); i > index; i--) {
+    key_array_[i] = key_array_[i - 1];
+    rid_array_[i] = rid_array_[i - 1];
+  }
+  key_array_[index] = key;
+  rid_array_[index] = value;
+  ChangeSizeBy(1);
+  for (size_t i = 0; i < num_tombstones_; i++) {
+    if (tombstones_[i] >= static_cast<size_t>(index)) {
+      tombstones_[i]++;
+    }
+  }
+}
+
+FULL_INDEX_TEMPLATE_ARGUMENTS
+void B_PLUS_TREE_LEAF_PAGE_TYPE::RemoveAt(int index) {
+  ClearTombstone(index);
+  for (int i = index + 1; i < GetSize(); i++) {
+    key_array_[i - 1] = key_array_[i];
+    rid_array_[i - 1] = rid_array_[i];
+  }
+  ChangeSizeBy(-1);
+  for (size_t i = 0; i < num_tombstones_; i++) {
+    if (tombstones_[i] > static_cast<size_t>(index)) {
+      tombstones_[i]--;
+    }
+  }
+}
+
+FULL_INDEX_TEMPLATE_ARGUMENTS
+void B_PLUS_TREE_LEAF_PAGE_TYPE::DeleteAt(int index) {
+  if (IsTombstone(index)) {
+    return;
+  }
+  if constexpr (LEAF_PAGE_TOMB_CNT == 0) {
+    RemoveAt(index);
+  } else {
+    if (num_tombstones_ == LEAF_PAGE_TOMB_CNT) {
+      const int oldest = static_cast<int>(tombstones_[0]);
+      RemoveAt(oldest);
+      if (index > oldest) {
+        index--;
+      }
+    }
+    tombstones_[num_tombstones_++] = index;
+  }
+}
+
+FULL_INDEX_TEMPLATE_ARGUMENTS
+void B_PLUS_TREE_LEAF_PAGE_TYPE::SplitTo(BPlusTreeLeafPage *right) {
+  const int mid = GetSize() / 2;
+  const int right_size = GetSize() - mid;
+  for (int i = 0; i < right_size; i++) {
+    right->key_array_[i] = key_array_[mid + i];
+    right->rid_array_[i] = rid_array_[mid + i];
+  }
+  right->SetSize(right_size);
+  right->next_page_id_ = next_page_id_;
+  right->num_tombstones_ = 0;
+  size_t left_tombs = 0;
+  for (size_t i = 0; i < num_tombstones_; i++) {
+    if (tombstones_[i] >= static_cast<size_t>(mid)) {
+      right->tombstones_[right->num_tombstones_++] = tombstones_[i] - mid;
+    } else {
+      tombstones_[left_tombs++] = tombstones_[i];
+    }
+  }
+  num_tombstones_ = left_tombs;
+  SetSize(mid);
+}
+
 template class BPlusTreeLeafPage<GenericKey<4>, RID, GenericComparator<4>>;
 
 template class BPlusTreeLeafPage<GenericKey<8>, RID, GenericComparator<8>>;

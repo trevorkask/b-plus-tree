@@ -77,6 +77,13 @@ class BPlusTreeLeafPage : public BPlusTreePage {
   auto ValueAt(int index) const -> ValueType;
   void SetValueAt(int index, const ValueType &value);
 
+  auto IsTombstone(int index) const -> bool;
+  auto ClearTombstone(int index) -> bool;
+  void InsertAt(int index, const KeyType &key, const ValueType &value);
+  void RemoveAt(int index);
+  void DeleteAt(int index);
+  void SplitTo(BPlusTreeLeafPage *right);
+
   /**
    * @brief for test only return a string representing all keys in
    * this leaf page formatted as "(tombkey1, tombkey2, ...|key1,key2,key3,...)"
