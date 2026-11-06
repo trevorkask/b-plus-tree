@@ -27,18 +27,70 @@ FULL_INDEX_TEMPLATE_ARGUMENTS
 INDEXITERATOR_TYPE::IndexIterator() = default;
 
 FULL_INDEX_TEMPLATE_ARGUMENTS
-INDEXITERATOR_TYPE::~IndexIterator() = default;  // NOLINT
-
-FULL_INDEX_TEMPLATE_ARGUMENTS
-auto INDEXITERATOR_TYPE::IsEnd() -> bool { UNIMPLEMENTED("TODO(P2): Add implementation."); }
-
-FULL_INDEX_TEMPLATE_ARGUMENTS
-auto INDEXITERATOR_TYPE::operator*() -> std::pair<const KeyType &, const ValueType &> {
-  UNIMPLEMENTED("TODO(P2): Add implementation.");
+INDEXITERATOR_TYPE::IndexIterator(std::shared_ptr<TracedBufferPoolManager> bpm, ReadPageGuard guard, int index)
+    : bpm_(std::move(bpm)), guard_(std::move(guard)), page_id_(guard_.GetPageId()), index_(index) {
+  SkipDeleted();
 }
 
 FULL_INDEX_TEMPLATE_ARGUMENTS
-auto INDEXITERATOR_TYPE::operator++() -> INDEXITERATOR_TYPE & { UNIMPLEMENTED("TODO(P2): Add implementation."); }
+INDEXITERATOR_TYPE::IndexIterator(IndexIterator &&other) noexcept
+    : bpm_(std::move(other.bpm_)),
+      guard_(std::move(other.guard_)),
+      page_id_(std::exchange(other.page_id_, INVALID_PAGE_ID)),
+      index_(std::exchange(other.index_, 0)) {}
+
+FULL_INDEX_TEMPLATE_ARGUMENTS
+auto INDEXITERATOR_TYPE::operator=(IndexIterator &&other) noexcept -> IndexIterator & {
+  if (this != &other) {
+    guard_ = std::move(other.guard_);
+    bpm_ = std::move(other.bpm_);
+    page_id_ = std::exchange(other.page_id_, INVALID_PAGE_ID);
+    index_ = std::exchange(other.index_, 0);
+  }
+  return *this;
+}
+
+FULL_INDEX_TEMPLATE_ARGUMENTS
+INDEXITERATOR_TYPE::~IndexIterator() = default;  // NOLINT
+
+FULL_INDEX_TEMPLATE_ARGUMENTS
+auto INDEXITERATOR_TYPE::IsEnd() -> bool { return page_id_ == INVALID_PAGE_ID; }
+
+FULL_INDEX_TEMPLATE_ARGUMENTS
+auto INDEXITERATOR_TYPE::operator*() -> std::pair<const KeyType &, const ValueType &> {
+  BUSTUB_ASSERT(!IsEnd(), "Cannot dereference the end iterator");
+  return guard_.As<B_PLUS_TREE_LEAF_PAGE_TYPE>()->EntryAt(index_);
+}
+
+FULL_INDEX_TEMPLATE_ARGUMENTS
+auto INDEXITERATOR_TYPE::operator++() -> INDEXITERATOR_TYPE & {
+  if (!IsEnd()) {
+    index_++;
+    SkipDeleted();
+  }
+  return *this;
+}
+
+FULL_INDEX_TEMPLATE_ARGUMENTS
+void INDEXITERATOR_TYPE::SkipDeleted() {
+  while (!IsEnd()) {
+    const auto *leaf = guard_.As<B_PLUS_TREE_LEAF_PAGE_TYPE>();
+    while (index_ < leaf->GetSize() && leaf->IsTombstone(index_)) {
+      index_++;
+    }
+    if (index_ < leaf->GetSize()) {
+      return;
+    }
+    const auto next_id = leaf->GetNextPageId();
+    guard_.Drop();
+    page_id_ = INVALID_PAGE_ID;
+    index_ = 0;
+    if (next_id != INVALID_PAGE_ID) {
+      guard_ = bpm_->ReadPage(next_id);
+      page_id_ = next_id;
+    }
+  }
+}
 
 template class IndexIterator<GenericKey<4>, RID, GenericComparator<4>>;
 

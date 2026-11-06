@@ -76,6 +76,7 @@ class BPlusTreeLeafPage : public BPlusTreePage {
   void SetKeyAt(int index, const KeyType &key);
   auto ValueAt(int index) const -> ValueType;
   void SetValueAt(int index, const ValueType &value);
+  auto EntryAt(int index) const -> std::pair<const KeyType &, const ValueType &>;
 
   auto IsTombstone(int index) const -> bool;
   auto ClearTombstone(int index) -> bool;

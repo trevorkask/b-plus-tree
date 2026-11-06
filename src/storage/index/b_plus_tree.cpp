@@ -436,7 +436,20 @@ void BPLUSTREE_TYPE::RebalanceAfterDelete(Context &ctx, std::vector<page_id_t> *
  * @return : index iterator
  */
 FULL_INDEX_TEMPLATE_ARGUMENTS
-auto BPLUSTREE_TYPE::Begin() -> INDEXITERATOR_TYPE { UNIMPLEMENTED("TODO(P2): Add implementation."); }
+auto BPLUSTREE_TYPE::Begin() -> INDEXITERATOR_TYPE {
+  ReadPageGuard header = bpm_->ReadPage(header_page_id_);
+  const auto root_id = header.As<BPlusTreeHeaderPage>()->root_page_id_;
+  if (root_id == INVALID_PAGE_ID) {
+    return End();
+  }
+  ReadPageGuard guard = bpm_->ReadPage(root_id);
+  header.Drop();
+  while (!guard.As<BPlusTreePage>()->IsLeafPage()) {
+    ReadPageGuard child = bpm_->ReadPage(guard.As<InternalPage>()->ValueAt(0));
+    guard = std::move(child);
+  }
+  return INDEXITERATOR_TYPE(bpm_, std::move(guard), 0);
+}
 
 /**
  * @brief Input parameter is low key, find the leaf page that contains the input key
@@ -444,7 +457,22 @@ auto BPLUSTREE_TYPE::Begin() -> INDEXITERATOR_TYPE { UNIMPLEMENTED("TODO(P2): Ad
  * @return : index iterator
  */
 FULL_INDEX_TEMPLATE_ARGUMENTS
-auto BPLUSTREE_TYPE::Begin(const KeyType &key) -> INDEXITERATOR_TYPE { UNIMPLEMENTED("TODO(P2): Add implementation."); }
+auto BPLUSTREE_TYPE::Begin(const KeyType &key) -> INDEXITERATOR_TYPE {
+  ReadPageGuard header = bpm_->ReadPage(header_page_id_);
+  const auto root_id = header.As<BPlusTreeHeaderPage>()->root_page_id_;
+  if (root_id == INVALID_PAGE_ID) {
+    return End();
+  }
+  ReadPageGuard guard = bpm_->ReadPage(root_id);
+  header.Drop();
+  while (!guard.As<BPlusTreePage>()->IsLeafPage()) {
+    const auto *page = guard.As<InternalPage>();
+    ReadPageGuard child = bpm_->ReadPage(page->ValueAt(ChildIndex(page, key)));
+    guard = std::move(child);
+  }
+  const int index = LeafKeyIndex(guard.As<LeafPage>(), key);
+  return INDEXITERATOR_TYPE(bpm_, std::move(guard), index);
+}
 
 /**
  * @brief Input parameter is void, construct an index iterator representing the end
@@ -452,7 +480,7 @@ auto BPLUSTREE_TYPE::Begin(const KeyType &key) -> INDEXITERATOR_TYPE { UNIMPLEME
  * @return : index iterator
  */
 FULL_INDEX_TEMPLATE_ARGUMENTS
-auto BPLUSTREE_TYPE::End() -> INDEXITERATOR_TYPE { UNIMPLEMENTED("TODO(P2): Add implementation."); }
+auto BPLUSTREE_TYPE::End() -> INDEXITERATOR_TYPE { return INDEXITERATOR_TYPE(); }
 
 /**
  * @return Page id of the root of this tree

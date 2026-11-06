@@ -80,6 +80,11 @@ FULL_INDEX_TEMPLATE_ARGUMENTS
 void B_PLUS_TREE_LEAF_PAGE_TYPE::SetValueAt(int index, const ValueType &value) { rid_array_[index] = value; }
 
 FULL_INDEX_TEMPLATE_ARGUMENTS
+auto B_PLUS_TREE_LEAF_PAGE_TYPE::EntryAt(int index) const -> std::pair<const KeyType &, const ValueType &> {
+  return {key_array_[index], rid_array_[index]};
+}
+
+FULL_INDEX_TEMPLATE_ARGUMENTS
 auto B_PLUS_TREE_LEAF_PAGE_TYPE::IsTombstone(int index) const -> bool {
   for (size_t i = 0; i < num_tombstones_; i++) {
     if (tombstones_[i] == static_cast<size_t>(index)) {
