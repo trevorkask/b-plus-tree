@@ -82,13 +82,14 @@ void INDEXITERATOR_TYPE::SkipDeleted() {
       return;
     }
     const auto next_id = leaf->GetNextPageId();
-    guard_.Drop();
-    page_id_ = INVALID_PAGE_ID;
-    index_ = 0;
-    if (next_id != INVALID_PAGE_ID) {
-      guard_ = bpm_->ReadPage(next_id);
-      page_id_ = next_id;
+    if (next_id == INVALID_PAGE_ID) {
+      guard_.Drop();
+    } else {
+      ReadPageGuard next = bpm_->ReadPage(next_id);
+      guard_ = std::move(next);
     }
+    page_id_ = next_id;
+    index_ = 0;
   }
 }
 

@@ -95,6 +95,9 @@ auto B_PLUS_TREE_LEAF_PAGE_TYPE::IsTombstone(int index) const -> bool {
 }
 
 FULL_INDEX_TEMPLATE_ARGUMENTS
+auto B_PLUS_TREE_LEAF_PAGE_TYPE::GetTombstoneCount() const -> size_t { return num_tombstones_; }
+
+FULL_INDEX_TEMPLATE_ARGUMENTS
 auto B_PLUS_TREE_LEAF_PAGE_TYPE::ClearTombstone(int index) -> bool {
   for (size_t i = 0; i < num_tombstones_; i++) {
     if (tombstones_[i] == static_cast<size_t>(index)) {

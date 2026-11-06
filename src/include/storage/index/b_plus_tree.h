@@ -126,6 +126,8 @@ class BPlusTree {
 
   auto ChildIndex(const InternalPage *page, const KeyType &key) const -> int;
 
+  auto FindLeafForWrite(const KeyType &key) -> std::optional<WritePageGuard>;
+
   void InsertIntoParent(Context &ctx, page_id_t left_id, const KeyType &key, page_id_t right_id);
 
   void RebalanceAfterDelete(Context &ctx, std::vector<page_id_t> *removed_pages);

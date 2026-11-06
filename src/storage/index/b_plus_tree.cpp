@@ -121,6 +121,23 @@ auto BPLUSTREE_TYPE::GetValue(const KeyType &key, std::vector<ValueType> *result
  */
 FULL_INDEX_TEMPLATE_ARGUMENTS
 auto BPLUSTREE_TYPE::Insert(const KeyType &key, const ValueType &value) -> bool {
+  auto leaf_guard = FindLeafForWrite(key);
+  if (leaf_guard.has_value()) {
+    auto *leaf = leaf_guard->template AsMut<LeafPage>();
+    const int index = LeafKeyIndex(leaf, key);
+    if (index < leaf->GetSize() && comparator_(leaf->KeyAt(index), key) == 0) {
+      if (!leaf->ClearTombstone(index)) {
+        return false;
+      }
+      leaf->SetValueAt(index, value);
+      return true;
+    }
+    if (leaf->GetSize() + 1 < leaf->GetMaxSize()) {
+      leaf->InsertAt(index, key, value);
+      return true;
+    }
+    leaf_guard.reset();
+  }
   Context ctx;
   ctx.header_page_ = bpm_->WritePage(header_page_id_);
   ctx.root_page_id_ = ctx.header_page_->As<BPlusTreeHeaderPage>()->root_page_id_;
@@ -184,6 +201,28 @@ auto BPLUSTREE_TYPE::Insert(const KeyType &key, const ValueType &value) -> bool 
   InsertIntoParent(ctx, ctx.write_set_.back().GetPageId(), right->KeyAt(0), right_id);
   release_ancestors();
   return true;
+}
+
+FULL_INDEX_TEMPLATE_ARGUMENTS
+auto BPLUSTREE_TYPE::FindLeafForWrite(const KeyType &key) -> std::optional<WritePageGuard> {
+  ReadPageGuard parent = bpm_->ReadPage(header_page_id_);
+  const auto root_id = parent.As<BPlusTreeHeaderPage>()->root_page_id_;
+  if (root_id == INVALID_PAGE_ID) {
+    return std::nullopt;
+  }
+  ReadPageGuard guard = bpm_->ReadPage(root_id);
+  while (!guard.As<BPlusTreePage>()->IsLeafPage()) {
+    const auto *page = guard.As<InternalPage>();
+    ReadPageGuard child = bpm_->ReadPage(page->ValueAt(ChildIndex(page, key)));
+    parent.Drop();
+    parent = std::move(guard);
+    guard = std::move(child);
+  }
+  const auto leaf_id = guard.GetPageId();
+  guard.Drop();
+  WritePageGuard leaf = bpm_->WritePage(leaf_id);
+  parent.Drop();
+  return leaf;
 }
 
 FULL_INDEX_TEMPLATE_ARGUMENTS
@@ -257,6 +296,22 @@ void BPLUSTREE_TYPE::InsertIntoParent(Context &ctx, page_id_t left_id, const Key
  */
 FULL_INDEX_TEMPLATE_ARGUMENTS
 void BPLUSTREE_TYPE::Remove(const KeyType &key) {
+  auto leaf_guard = FindLeafForWrite(key);
+  if (!leaf_guard.has_value()) {
+    return;
+  }
+  auto *leaf_page = leaf_guard->template AsMut<LeafPage>();
+  const int leaf_index = LeafKeyIndex(leaf_page, key);
+  if (leaf_index == leaf_page->GetSize() || comparator_(leaf_page->KeyAt(leaf_index), key) != 0 ||
+      leaf_page->IsTombstone(leaf_index)) {
+    return;
+  }
+  if (leaf_page->GetSize() > leaf_page->GetMinSize() ||
+      leaf_page->GetTombstoneCount() < static_cast<size_t>(LEAF_PAGE_TOMB_CNT)) {
+    leaf_page->DeleteAt(leaf_index);
+    return;
+  }
+  leaf_guard.reset();
   Context ctx;
   ctx.header_page_ = bpm_->WritePage(header_page_id_);
   ctx.root_page_id_ = ctx.header_page_->As<BPlusTreeHeaderPage>()->root_page_id_;
@@ -322,7 +377,16 @@ void BPLUSTREE_TYPE::RebalanceAfterDelete(Context &ctx, std::vector<page_id_t> *
     BUSTUB_ASSERT(index >= 0, "Deleted child is missing from its parent");
     const bool use_left = index > 0;
     const int sibling_index = use_left ? index - 1 : index + 1;
-    WritePageGuard sibling_guard = bpm_->WritePage(parent->ValueAt(sibling_index));
+    WritePageGuard sibling_guard;
+    if (page->IsLeafPage() && use_left) {
+      const auto page_id = guard.GetPageId();
+      guard.Drop();
+      sibling_guard = bpm_->WritePage(parent->ValueAt(sibling_index));
+      guard = bpm_->WritePage(page_id);
+      page = guard.AsMut<BPlusTreePage>();
+    } else {
+      sibling_guard = bpm_->WritePage(parent->ValueAt(sibling_index));
+    }
     auto *sibling = sibling_guard.AsMut<BPlusTreePage>();
     const int separator_index = use_left ? index : index + 1;
 
